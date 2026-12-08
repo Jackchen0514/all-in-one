@@ -34,6 +34,8 @@ CERT_GROUP=allinone-cert
 AGENT_BIN=/usr/local/bin/allinone-agent
 AGENT_CONF=/etc/allinone/agent.json
 NET_CONF=/etc/allinone/network.conf   # IPV6=0|1, the --ipv6 choice of this machine
+HOSTS_FILE="${AIO_HOSTS_FILE:-/etc/hosts}"
+HOSTS_TAG="# allinone-local-panel"
 HY_BIN=/usr/local/bin/hysteria
 HY_CONF_DIR=/etc/hysteria
 HY_DATA_DIR=/var/lib/hysteria
@@ -680,6 +682,7 @@ EOF
   systemctl enable allinone >/dev/null 2>&1
   systemctl restart allinone
   open_port "$PANEL_PORT" tcp
+  FIREWALL_HINT="$FIREWALL_HINT TCP $PANEL_PORT;"
 
   info "waiting for panel"
   wait_panel || die "panel did not start; see: journalctl -u allinone -n 50"
@@ -742,6 +745,67 @@ node_name() {  # node_name LABEL
   if [ "$(echo "$TYPES" | tr ',' '\n' | grep -c .)" -gt 1 ]; then echo "$NODE_NAME $1"; else echo "$NODE_NAME"; fi
 }
 
+panel_is_local() {
+  [ "$MODE" = all ] && return 0
+  [ -f "$PANEL_DIR/.env" ] || return 1
+  local pub; pub="$(env_get AIO_PUBLIC_URL)"
+  [ -n "$pub" ] && python3 -c 'import sys, urllib.parse
+def key(u):
+    p = urllib.parse.urlsplit(u)
+    return (p.scheme.lower(), (p.hostname or "").lower(), p.port or (443 if p.scheme.lower() == "https" else 80))
+sys.exit(0 if key(sys.argv[1]) == key(sys.argv[2]) else 1)' "$PANEL_URL" "$pub"
+}
+
+# ensure_local_panel_host URL: route the panel domain to 127.0.0.1 in /etc/hosts when panel and
+# node share a machine, so allinone-agent / hysteria-server / hy2mgr-node-sync work even on NAT
+# VPSes without hairpinning or before DNS propagates, while still verifying the domain TLS cert.
+ensure_local_panel_host() {
+  local host
+  host="$(python3 -c 'import ipaddress, sys, urllib.parse
+h = (urllib.parse.urlsplit(sys.argv[1]).hostname or "").lower()
+try:
+    ipaddress.ip_address(h)
+except ValueError:
+    if h: print(h)' "$1")"
+  [ -n "$host" ] || return 0
+  HOSTS_FILE="$HOSTS_FILE" HOSTS_TAG="$HOSTS_TAG" HOST="$host" python3 - <<'PY'
+import os
+
+path, tag, host = os.environ["HOSTS_FILE"], os.environ["HOSTS_TAG"], os.environ["HOST"]
+try:
+    with open(path) as f:
+        lines = f.read().splitlines()
+except OSError:
+    lines = []
+kept = [l for l in lines if not l.rstrip().endswith(tag)]
+already = any(
+    parts[0] == "127.0.0.1" and host in [p.lower() for p in parts[1:]]
+    for l in kept
+    for parts in [l.split("#", 1)[0].split()]
+    if parts
+)
+if not already:
+    kept.append("127.0.0.1 %s %s" % (host, tag))
+with open(path, "w") as f:
+    f.write(("\n".join(kept) + "\n") if kept else "")
+PY
+}
+
+remove_local_panel_host() {
+  [ -f "$HOSTS_FILE" ] || return 0
+  HOSTS_FILE="$HOSTS_FILE" HOSTS_TAG="$HOSTS_TAG" python3 - <<'PY'
+import os
+
+path, tag = os.environ["HOSTS_FILE"], os.environ["HOSTS_TAG"]
+with open(path) as f:
+    lines = f.read().splitlines()
+kept = [l for l in lines if not l.rstrip().endswith(tag)]
+if len(kept) != len(lines):
+    with open(path, "w") as f:
+        f.write(("\n".join(kept) + "\n") if kept else "")
+PY
+}
+
 install_node() {
   ask DOMAIN "Node domain (e.g. hk.example.com)"
   valid_domain "$DOMAIN" || die "invalid domain: $DOMAIN"
@@ -760,6 +824,14 @@ install_node() {
   resolve_ipv6
   setup_cloudflare "$DOMAIN"
   setup_ipv6_domain
+
+  if panel_is_local; then
+    local p_host p_port
+    p_host="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$PANEL_URL")"
+    p_port="$(env_get AIO_PORT)"; p_port="${p_port:-$PANEL_PORT}"
+    [ -n "${PANEL_RESOLVE:-}" ] || [ -z "$p_host" ] || PANEL_RESOLVE="$p_host:$p_port:127.0.0.1"
+    ensure_local_panel_host "$PANEL_URL"
+  fi
 
   info "checking panel API"
   panel_api GET /stats >/dev/null || die "cannot reach panel API at $PANEL_URL (check URL / API token)"
@@ -837,7 +909,7 @@ install_hysteria_node() {
 
   # Same machine as the panel -> stats API stays on localhost.
   local stats_listen stats_url local_panel=0
-  if [ "$MODE" = all ]; then
+  if panel_is_local; then
     local_panel=1
     stats_listen="127.0.0.1:$STATS_PORT"; stats_url="http://127.0.0.1:$STATS_PORT"
   else
@@ -936,8 +1008,9 @@ EOF
   NODE_SUMMARY="$NODE_SUMMARY
   Hysteria2:  $DOMAIN:$listen_port/udp${hop:+，端口跳跃 $hop}  配置 $conf
               统计 API $stats_url（仅需对面板开放），日志 journalctl -u hysteria-server -f"
+  FIREWALL_HINT="$FIREWALL_HINT UDP $listen_port${hop:+、UDP $hop};"
   if [ $local_panel = 0 ]; then
-    FIREWALL_HINT="$FIREWALL_HINT UDP $listen_port${hop:+、UDP $hop}、来自面板的 TCP $STATS_PORT;"
+    FIREWALL_HINT="$FIREWALL_HINT 来自面板的 TCP $STATS_PORT;"
   fi
 }
 
@@ -1226,9 +1299,10 @@ install_anytls_node() {
   local panel_port=""   # on a re-install the panel's port wins (it may have been changed there)
   IFS=$'\x1f' read -r _ panel_port _ < <(find_node anytls) || true
   if [ -z "$AT_PORT" ]; then
+    local local_panel_port; local_panel_port="$(env_get AIO_PORT)"; local_panel_port="${local_panel_port:-$PANEL_PORT}"
     if [ -n "$panel_port" ]; then AT_PORT="$panel_port"
     elif [ -n "$old_listen" ]; then AT_PORT="${old_listen##*:}"
-    elif [ "$MODE" = all ] && [ "$PANEL_PORT" = 443 ]; then AT_PORT=8443
+    elif panel_is_local && [ "$local_panel_port" = 443 ]; then AT_PORT=8443
     else AT_PORT=443; fi
   fi
   check_port tcp AT_PORT anytls-server.service --anytls-port
@@ -1332,7 +1406,7 @@ print(json.dumps({"token": os.environ["TOKEN"], "type": "anytls", "api": os.envi
   NODE_SUMMARY="$NODE_SUMMARY
   AnyTLS:     $DOMAIN:$AT_PORT/tcp  管理 API $AT_API (仅本机)，日志 journalctl -u anytls-server -f${adopted:+
               已接管原 anytls-go：$adopted}"
-  [ "$MODE" = all ] || FIREWALL_HINT="$FIREWALL_HINT TCP $AT_PORT;"
+  FIREWALL_HINT="$FIREWALL_HINT TCP $AT_PORT;"
 }
 
 # ---- node: shadowsocks -----------------------------------------------------
@@ -1505,7 +1579,11 @@ PY
   systemctl daemon-reload
   systemctl enable allinone-agent >/dev/null 2>&1
   # one cycle in the foreground so problems show up right here, then the service takes over
-  python3 "$AGENT_BIN" --config "$AGENT_CONF" --once || warn "first agent cycle reported errors (see above)"
+  if ! python3 "$AGENT_BIN" --config "$AGENT_CONF" --once; then
+    warn "first agent cycle reported errors (see above)"
+    NODE_SUMMARY="$NODE_SUMMARY
+  ${c_ylw}警告: allinone-agent 首次同步失败，AnyTLS 用户与 SS 端口尚未下发，请检查: journalctl -u allinone-agent -n 30${c_off}"
+  fi
   systemctl restart allinone-agent
 }
 
@@ -1643,6 +1721,10 @@ update_all() {
   install_pkgs curl python3 tar
   if [ $panel = 1 ] || [ $agent = 1 ]; then fetch_source; fi
   if [ -x "$ACME_HOME/acme.sh" ]; then ensure_cron; ensure_acme_cron; fi
+  if [ $panel = 1 ] && { [ $hy = 1 ] || [ $agent = 1 ]; }; then
+    local pub; pub="$(env_get AIO_PUBLIC_URL)"
+    [ -z "$pub" ] || ensure_local_panel_host "$pub"
+  fi
   if [ $panel = 1 ]; then update_panel; fi
   if [ $hy = 1 ]; then update_hysteria_node; fi
   if [ $at = 1 ] && [ "$UPDATE_AT" = 1 ]; then
@@ -1670,6 +1752,7 @@ uninstall() {
       rm -f /etc/systemd/system/allinone.service
       rm -rf "$PANEL_DIR/allinone" "$PANEL_DIR/.env"
       [ -f "$AGENT_CONF" ] || [ -f "$HY_CONF_DIR/config.yaml" ] || rm -f "$NET_CONF"
+      remove_local_panel_host
       info "panel removed. Database kept at $PANEL_DIR/data, certificates in $CERT_DIR (delete them manually if not needed)";;
     node)
       local hy_units="hysteria-server" hy_files=(/etc/systemd/system/hysteria-server.service "$HY_BIN" /etc/sysctl.d/99-hysteria.conf)
@@ -1693,7 +1776,10 @@ uninstall() {
       rm -rf /var/lib/allinone-agent
       if [ -f "$PANEL_DIR/.env" ]; then  # the panel stays: keep its IPv6 choice, drop the node's domain
         [ ! -f "$NET_CONF" ] || sed -i 's/^IPV6_DOMAIN=.*/IPV6_DOMAIN=/; s/^IPV6_MAIN=.*/IPV6_MAIN=/' "$NET_CONF"
-      else rm -f "$NET_CONF"; fi
+      else
+        rm -f "$NET_CONF"
+        remove_local_panel_host
+      fi
       info "node services removed (anytls database kept in $AT_DATA_DIR). Delete the nodes in the panel as well.";;
     *) die "usage: install.sh uninstall panel|node";;
   esac

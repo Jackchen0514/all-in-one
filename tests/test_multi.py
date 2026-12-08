@@ -739,6 +739,55 @@ class MultiTest(test_api.APITest):
         self.assertFalse(agent.run_once()[0])
         self.assertEqual(fake.users, {})
 
+    def test_install_local_panel_hosts(self):
+        import subprocess
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(repo, "install.sh")
+        hosts = os.path.join(self.tmp, "hosts")
+        with open(hosts, "w") as f:
+            f.write("127.0.0.1 localhost")  # intentionally no trailing newline
+        panel_dir = os.path.join(self.tmp, "panel")
+        os.makedirs(panel_dir)
+        with open(os.path.join(panel_dir, ".env"), "w") as f:
+            f.write("AIO_PUBLIC_URL=https://panel.example.com:10371\nAIO_PORT=10371\n")
+        bash = r'''
+set -euo pipefail
+HOSTS_FILE="$1"; HOSTS_TAG="# allinone-local-panel"; PANEL_DIR="$2"; MODE=node
+env_get() { sed -n "s/^$1=//p" "$PANEL_DIR/.env" 2>/dev/null | head -1; }
+eval "$(awk '/^(panel_is_local|ensure_local_panel_host|remove_local_panel_host)\(\)/{p=1} p{print} p && /^\}$/{p=0}' "$3")"
+PANEL_URL="https://panel.example.com:10371"
+panel_is_local
+ensure_local_panel_host "$PANEL_URL"
+ensure_local_panel_host "https://1.2.3.4:10371"   # IP host is ignored
+ensure_local_panel_host "https://panel2.example.com"  # replaces previous tagged entry
+PANEL_URL="https://other.example.com"
+! panel_is_local
+'''
+        r = subprocess.run(["bash", "-c", bash, "test", hosts, panel_dir, script],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        with open(hosts) as f:
+            content = f.read()
+        self.assertEqual(content, "127.0.0.1 localhost\n127.0.0.1 panel2.example.com # allinone-local-panel\n")
+        # Manual entry is preserved without adding a duplicate tagged line; removal only strips the tagged line.
+        with open(hosts, "w") as f:
+            f.write("127.0.0.1 localhost\n127.0.0.1 manual.example.com\n127.0.0.1 panel2.example.com # allinone-local-panel\n")
+        bash_rm = r'''
+set -euo pipefail
+HOSTS_FILE="$1"; HOSTS_TAG="# allinone-local-panel"
+eval "$(awk '/^(ensure_local_panel_host|remove_local_panel_host)\(\)/{p=1} p{print} p && /^\}$/{p=0}' "$2")"
+ensure_local_panel_host "https://manual.example.com:443"
+grep -qxF "127.0.0.1 manual.example.com" "$HOSTS_FILE"
+! grep -q "allinone-local-panel" "$HOSTS_FILE"
+ensure_local_panel_host "https://panel2.example.com"
+remove_local_panel_host
+'''
+        r = subprocess.run(["bash", "-c", bash_rm, "test", hosts, script],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        with open(hosts) as f:
+            self.assertEqual(f.read(), "127.0.0.1 localhost\n127.0.0.1 manual.example.com\n")
+
 
 # Don't run the inherited hysteria tests a second time.
 for _name in [k for k in vars(test_api.APITest) if k.startswith("test_")]:
