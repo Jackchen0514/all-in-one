@@ -514,7 +514,7 @@ for line in sys.stdin.read().splitlines():
 
 acme_issue() {  # acme_issue DOMAIN ZONE_ID
   CF_Token="$CF_TOKEN" CF_Zone_ID="$2" "$ACME_HOME/acme.sh" --issue --dns dns_cf -d "$1" \
-    --server letsencrypt --keylength ec-256
+    --server letsencrypt --keylength ec-384
 }
 
 # issue_cert DOMAIN SERVICE -> $CERT_DIR/DOMAIN/{fullchain,key}.pem, readable by group $CERT_GROUP.
